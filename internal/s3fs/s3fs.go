@@ -3,11 +3,13 @@ package s3fs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -15,12 +17,21 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-git/go-billy/v5"
 )
 
+const (
+	defaultLargeFileThreshold = int64(32 * 1024 * 1024)
+	defaultMultipartPartSize  = int64(8 * 1024 * 1024)
+	minMultipartPartSize      = int64(5 * 1024 * 1024)
+)
+
 type Config struct {
-	Bucket string
-	Prefix string
+	Bucket             string
+	Prefix             string
+	LargeFileThreshold int64
+	MultipartPartSize  int64
 }
 
 type S3Client interface {
@@ -30,25 +41,44 @@ type S3Client interface {
 	HeadObject(context.Context, *s3.HeadObjectInput, ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
 	ListObjectsV2(context.Context, *s3.ListObjectsV2Input, ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 	CopyObject(context.Context, *s3.CopyObjectInput, ...func(*s3.Options)) (*s3.CopyObjectOutput, error)
+	CreateMultipartUpload(context.Context, *s3.CreateMultipartUploadInput, ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error)
+	UploadPart(context.Context, *s3.UploadPartInput, ...func(*s3.Options)) (*s3.UploadPartOutput, error)
+	CompleteMultipartUpload(context.Context, *s3.CompleteMultipartUploadInput, ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
+	AbortMultipartUpload(context.Context, *s3.AbortMultipartUploadInput, ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
 
 type FS struct {
-	client S3Client
-	bucket string
-	prefix string
-	root   string
-	mu     sync.Mutex
+	client             S3Client
+	bucket             string
+	prefix             string
+	root               string
+	largeFileThreshold int64
+	multipartPartSize  int64
+	mu                 sync.Mutex
 }
 
 func New(client S3Client, cfg Config) (*FS, error) {
 	if cfg.Bucket == "" {
 		return nil, fmt.Errorf("S3 bucket is required")
 	}
+	largeFileThreshold := cfg.LargeFileThreshold
+	if largeFileThreshold <= 0 {
+		largeFileThreshold = defaultLargeFileThreshold
+	}
+	multipartPartSize := cfg.MultipartPartSize
+	if multipartPartSize <= 0 {
+		multipartPartSize = defaultMultipartPartSize
+	}
+	if multipartPartSize < minMultipartPartSize {
+		return nil, fmt.Errorf("multipart part size must be >= %d bytes", minMultipartPartSize)
+	}
 	return &FS{
-		client: client,
-		bucket: cfg.Bucket,
-		prefix: strings.Trim(strings.TrimSpace(cfg.Prefix), "/"),
-		root:   "/",
+		client:             client,
+		bucket:             cfg.Bucket,
+		prefix:             strings.Trim(strings.TrimSpace(cfg.Prefix), "/"),
+		root:               "/",
+		largeFileThreshold: largeFileThreshold,
+		multipartPartSize:  multipartPartSize,
 	}, nil
 }
 
@@ -95,10 +125,12 @@ func (f *FS) Chroot(name string) (billy.Filesystem, error) {
 		prefix = prefix + "/" + name
 	}
 	return &FS{
-		client: f.client,
-		bucket: f.bucket,
-		prefix: prefix,
-		root:   "/" + name,
+		client:             f.client,
+		bucket:             f.bucket,
+		prefix:             prefix,
+		root:               "/" + name,
+		largeFileThreshold: f.largeFileThreshold,
+		multipartPartSize:  f.multipartPartSize,
 	}, nil
 }
 
@@ -121,9 +153,52 @@ func (f *FS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, erro
 		mode:     perm,
 	}
 	if flag&os.O_TRUNC != 0 {
-		file.data = []byte{}
+		file.data = make([]byte, 0)
 		file.dirty = true
+		file.size = 0
+		if file.writable && f.largeFileThreshold == 0 {
+			if err := file.spillToTemp(); err != nil {
+				return nil, err
+			}
+		}
 	} else {
+		head, headErr := f.client.HeadObject(context.Background(), &s3.HeadObjectInput{
+			Bucket: aws.String(f.bucket), Key: aws.String(key),
+		})
+		if headErr != nil {
+			if flag&os.O_CREATE == 0 {
+				return nil, os.ErrNotExist
+			}
+			file.data = make([]byte, 0)
+			file.dirty = true
+			file.size = 0
+			return file, nil
+		}
+		size := aws.ToInt64(head.ContentLength)
+		file.size = size
+		file.modTime = aws.ToTime(head.LastModified)
+		if size > f.largeFileThreshold {
+			if err := file.spillToTemp(); err != nil {
+				return nil, err
+			}
+			out, err := f.client.GetObject(context.Background(), &s3.GetObjectInput{
+				Bucket: aws.String(f.bucket), Key: aws.String(key),
+			})
+			if err != nil {
+				return nil, err
+			}
+			if _, err := io.Copy(file.tempFile, out.Body); err != nil {
+				_ = out.Body.Close()
+				return nil, err
+			}
+			if err := out.Body.Close(); err != nil {
+				return nil, err
+			}
+			if file.append {
+				file.pos = size
+			}
+			return file, nil
+		}
 		out, err := f.client.GetObject(context.Background(), &s3.GetObjectInput{
 			Bucket: aws.String(f.bucket), Key: aws.String(key),
 		})
@@ -137,17 +212,13 @@ func (f *FS) OpenFile(name string, flag int, perm os.FileMode) (billy.File, erro
 				return nil, closeErr
 			}
 			file.data = data
-			file.modTime = aws.ToTime(out.LastModified)
+			file.size = int64(len(data))
 			if file.append {
 				file.pos = int64(len(data))
 			}
 			return file, nil
 		}
-		if flag&os.O_CREATE == 0 {
-			return nil, os.ErrNotExist
-		}
-		file.data = []byte{}
-		file.dirty = true
+		return nil, err
 	}
 	return file, nil
 }
@@ -308,7 +379,9 @@ type File struct {
 	name     string
 	key      string
 	data     []byte
+	tempFile *os.File
 	pos      int64
+	size     int64
 	writable bool
 	append   bool
 	dirty    bool
@@ -319,12 +392,45 @@ type File struct {
 
 func (f *File) Name() string { return f.name }
 
+func (f *File) currentSize() int64 {
+	if f.tempFile != nil {
+		return f.size
+	}
+	return int64(len(f.data))
+}
+
+func (f *File) spillToTemp() error {
+	if f.tempFile != nil {
+		return nil
+	}
+	tempFile, err := os.CreateTemp("", "go-nfs-s3-*")
+	if err != nil {
+		return err
+	}
+	if len(f.data) > 0 {
+		if _, err := tempFile.Write(f.data); err != nil {
+			_ = tempFile.Close()
+			_ = os.Remove(tempFile.Name())
+			return err
+		}
+	}
+	f.tempFile = tempFile
+	f.size = int64(len(f.data))
+	f.data = nil
+	return nil
+}
+
 func (f *File) Read(p []byte) (int, error) {
 	if f.closed {
 		return 0, os.ErrClosed
 	}
-	if f.pos >= int64(len(f.data)) {
+	if f.pos >= f.currentSize() {
 		return 0, io.EOF
+	}
+	if f.tempFile != nil {
+		n, err := f.tempFile.ReadAt(p, f.pos)
+		f.pos += int64(n)
+		return n, err
 	}
 	n := copy(p, f.data[f.pos:])
 	f.pos += int64(n)
@@ -337,6 +443,9 @@ func (f *File) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if off < 0 {
 		return 0, syscall.EINVAL
+	}
+	if f.tempFile != nil {
+		return f.tempFile.ReadAt(p, off)
 	}
 	n := copy(p, f.data[off:])
 	if n < len(p) {
@@ -353,7 +462,23 @@ func (f *File) Write(p []byte) (int, error) {
 		return 0, os.ErrPermission
 	}
 	if f.append {
-		f.pos = int64(len(f.data))
+		f.pos = f.currentSize()
+	}
+	if f.tempFile != nil {
+		if _, err := f.tempFile.Seek(f.pos, io.SeekStart); err != nil {
+			return 0, err
+		}
+		n, err := f.tempFile.Write(p)
+		f.pos += int64(n)
+		if f.pos > f.size {
+			f.size = f.pos
+		}
+		if err == nil && f.size > f.fs.largeFileThreshold && len(f.data) > 0 {
+			f.data = nil
+		}
+		f.dirty = true
+		f.modTime = time.Now()
+		return n, err
 	}
 	end := f.pos + int64(len(p))
 	if end > int64(len(f.data)) {
@@ -363,6 +488,11 @@ func (f *File) Write(p []byte) (int, error) {
 	}
 	n := copy(f.data[f.pos:], p)
 	f.pos += int64(n)
+	if int64(len(f.data)) > f.fs.largeFileThreshold {
+		if err := f.spillToTemp(); err != nil {
+			return n, err
+		}
+	}
 	f.dirty = true
 	f.modTime = time.Now()
 	return n, nil
@@ -376,7 +506,7 @@ func (f *File) Seek(offset int64, whence int) (int64, error) {
 	case io.SeekCurrent:
 		base = f.pos
 	case io.SeekEnd:
-		base = int64(len(f.data))
+		base = f.currentSize()
 	default:
 		return 0, syscall.EINVAL
 	}
@@ -398,12 +528,28 @@ func (f *File) Truncate(size int64) error {
 	if size < 0 {
 		return syscall.EINVAL
 	}
+	if f.tempFile != nil {
+		if err := f.tempFile.Truncate(size); err != nil {
+			return err
+		}
+		f.size = size
+		if f.pos > size {
+			f.pos = size
+		}
+		f.dirty = true
+		return nil
+	}
 	if size < int64(len(f.data)) {
 		f.data = f.data[:size]
 	} else if size > int64(len(f.data)) {
 		expanded := make([]byte, size)
 		copy(expanded, f.data)
 		f.data = expanded
+	}
+	if int64(len(f.data)) > f.fs.largeFileThreshold {
+		if err := f.spillToTemp(); err != nil {
+			return err
+		}
 	}
 	f.dirty = true
 	return nil
@@ -417,11 +563,38 @@ func (f *File) Close() error {
 		return nil
 	}
 	f.closed = true
+	if f.tempFile != nil {
+		defer func() {
+			_ = os.Remove(f.tempFile.Name())
+		}()
+	}
 	if !f.dirty {
+		if f.tempFile != nil {
+			_ = f.tempFile.Close()
+		}
 		return nil
 	}
 	f.fs.mu.Lock()
 	defer f.fs.mu.Unlock()
+	if f.tempFile != nil {
+		defer f.tempFile.Close()
+		if _, err := f.tempFile.Seek(0, io.SeekStart); err != nil {
+			f.dirty = true
+			return err
+		}
+		if f.size >= f.fs.multipartPartSize {
+			err := f.uploadMultipartFromTemp()
+			f.dirty = err != nil
+			return err
+		}
+		_, err := f.fs.client.PutObject(context.Background(), &s3.PutObjectInput{
+			Bucket: aws.String(f.fs.bucket),
+			Key:    aws.String(f.key),
+			Body:   io.NewSectionReader(f.tempFile, 0, f.size),
+		})
+		f.dirty = err != nil
+		return err
+	}
 	_, err := f.fs.client.PutObject(context.Background(), &s3.PutObjectInput{
 		Bucket: aws.String(f.fs.bucket),
 		Key:    aws.String(f.key),
@@ -429,6 +602,97 @@ func (f *File) Close() error {
 	})
 	f.dirty = err != nil
 	return err
+}
+
+func (f *File) uploadMultipartFromTemp() error {
+	ctx := context.Background()
+	createOut, err := f.fs.client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(f.fs.bucket),
+		Key:    aws.String(f.key),
+	})
+	if err != nil {
+		return err
+	}
+	uploadID := aws.ToString(createOut.UploadId)
+	completed := make([]types.CompletedPart, 0, int((f.size/f.fs.multipartPartSize)+1))
+	partNumber := int32(1)
+	var offset int64
+	for offset < f.size {
+		partSize := f.fs.multipartPartSize
+		if remaining := f.size - offset; remaining < partSize {
+			partSize = remaining
+		}
+		uploadOut, uploadErr := f.fs.client.UploadPart(ctx, &s3.UploadPartInput{
+			Bucket:     aws.String(f.fs.bucket),
+			Key:        aws.String(f.key),
+			UploadId:   aws.String(uploadID),
+			PartNumber: aws.Int32(partNumber),
+			Body:       io.NewSectionReader(f.tempFile, offset, partSize),
+		})
+		if uploadErr != nil {
+			_, _ = f.fs.client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+				Bucket:   aws.String(f.fs.bucket),
+				Key:      aws.String(f.key),
+				UploadId: aws.String(uploadID),
+			})
+			return uploadErr
+		}
+		completed = append(completed, types.CompletedPart{
+			ETag:       uploadOut.ETag,
+			PartNumber: aws.Int32(partNumber),
+		})
+		offset += partSize
+		partNumber++
+	}
+	_, err = f.fs.client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket:   aws.String(f.fs.bucket),
+		Key:      aws.String(f.key),
+		UploadId: aws.String(uploadID),
+		MultipartUpload: &types.CompletedMultipartUpload{
+			Parts: completed,
+		},
+	})
+	return err
+}
+
+func ParseBytes(value string, fallback int64) int64 {
+	if value == "" {
+		return fallback
+	}
+	trimmed := strings.TrimSpace(strings.ToUpper(value))
+	multiplier := int64(1)
+	for _, unit := range []struct {
+		suffix string
+		mul    int64
+	}{
+		{"KB", 1024},
+		{"MB", 1024 * 1024},
+		{"GB", 1024 * 1024 * 1024},
+		{"B", 1},
+	} {
+		if strings.HasSuffix(trimmed, unit.suffix) {
+			trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, unit.suffix))
+			multiplier = unit.mul
+			break
+		}
+	}
+	number, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || number <= 0 {
+		return fallback
+	}
+	result := number * multiplier
+	if result <= 0 {
+		return fallback
+	}
+	return result
+}
+
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var noSuchKey *types.NoSuchKey
+	return errors.As(err, &noSuchKey)
 }
 
 var _ billy.Filesystem = (*FS)(nil)

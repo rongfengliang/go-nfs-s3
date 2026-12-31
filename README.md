@@ -22,6 +22,10 @@
 | `-session-token` | `AWS_SESSION_TOKEN` | 空 |
 | `-force-path-style` | `S3_FORCE_PATH_STYLE` | `false` |
 | `-cache-size` | `NFS_CACHE_SIZE` | `1024` |
+| `-large-file-threshold` | `NFS_LARGE_FILE_THRESHOLD` | `32MB` |
+| `-multipart-part-size` | `S3_MULTIPART_PART_SIZE` | `8MB` |
+
+`-large-file-threshold` 以上文件会切换为本地临时文件缓冲，避免内存全量加载；上传时超过 `-multipart-part-size` 会使用 S3 Multipart Upload。
 
 ## 运行
 

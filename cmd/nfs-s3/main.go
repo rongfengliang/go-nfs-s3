@@ -36,6 +36,8 @@ func main() {
 	sessionToken := flag.String("session-token", env("AWS_SESSION_TOKEN", ""), "S3 session token")
 	forcePathStyle := flag.Bool("force-path-style", envBool("S3_FORCE_PATH_STYLE", false), "Use path-style S3 addresses")
 	cacheSize := flag.Int("cache-size", envInt("NFS_CACHE_SIZE", 1024), "Number of NFS file handles to cache")
+	largeFileThreshold := flag.String("large-file-threshold", env("NFS_LARGE_FILE_THRESHOLD", "32MB"), "Threshold to switch to disk-backed buffering, supports B/KB/MB/GB")
+	multipartPartSize := flag.String("multipart-part-size", env("S3_MULTIPART_PART_SIZE", "8MB"), "S3 multipart upload part size, supports B/KB/MB/GB and must be >=5MB")
 	flag.Parse()
 
 	if *bucket == "" {
@@ -63,7 +65,12 @@ func main() {
 		}
 	}
 	client := s3.NewFromConfig(cfg, s3Options)
-	fs, err := s3fs.New(client, s3fs.Config{Bucket: *bucket, Prefix: *prefix})
+	fs, err := s3fs.New(client, s3fs.Config{
+		Bucket:             *bucket,
+		Prefix:             *prefix,
+		LargeFileThreshold: s3fs.ParseBytes(*largeFileThreshold, 32*1024*1024),
+		MultipartPartSize:  s3fs.ParseBytes(*multipartPartSize, 8*1024*1024),
+	})
 	if err != nil {
 		log.Fatal(err)
 	}
